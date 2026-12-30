@@ -82,9 +82,10 @@
     state: started
     enabled: true
 
-# ───────────────────────── Docker auto-prune (weekly systemd timer) ─────────────────────────
+# ───────────────────────── Docker auto-prune (systemd timer) ─────────────────────────
 - name: Install Docker auto-prune systemd units
   when: enable_docker_prune | bool
+  tags: [maintenance]
   block:
     - name: Render docker-prune service unit
       ansible.builtin.template:
@@ -104,6 +105,47 @@
         enabled: true
         state: started
         daemon_reload: true
+      when: not ansible_check_mode
+
+# ───────────────────────── Runner host disk maintenance (opt-in) ─────────────────────────
+- name: Install runner host disk maintenance
+  when:
+    - runner_host_maintenance | bool
+    - enable_docker_prune | bool
+  tags: [maintenance]
+  block:
+    - name: Render Docker prune pressure service unit
+      ansible.builtin.template:
+        src: docker-prune-pressure.service.j2
+        dest: /etc/systemd/system/docker-prune-pressure.service
+        mode: "0644"
+
+    - name: Render Docker prune pressure timer unit
+      ansible.builtin.template:
+        src: docker-prune-pressure.timer.j2
+        dest: /etc/systemd/system/docker-prune-pressure.timer
+        mode: "0644"
+
+    - name: Create journald drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Limit persistent journal disk usage
+      ansible.builtin.template:
+        src: journald-retention.conf.j2
+        dest: /etc/systemd/journald.conf.d/duckbug-retention.conf
+        mode: "0644"
+      notify: Restart systemd-journald
+
+    - name: Enable + start the docker-prune pressure timer
+      ansible.builtin.systemd:
+        name: docker-prune-pressure.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
 
 # ───────────────────────── app deploy ─────────────────────────
 - name: Create application directory

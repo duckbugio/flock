@@ -1,4 +1,4 @@
-# Managed by Ansible — weekly reclaim of unused Docker images + build cache.
+# Managed by Ansible — scheduled reclaim of unused Docker images + build cache.
 # `until=` compares the image's CREATION time (when CI built it), not when this host
 # pulled it, so a freshly pulled image can already be older than {{ docker_prune_keep_hours }}h
 # and is reclaimed as soon as nothing runs it: after an update the image you rolled off
@@ -13,3 +13,6 @@ Description=Prune unused Docker images and build cache
 Type=oneshot
 ExecStart=/usr/bin/docker image prune -af --filter until={{ docker_prune_keep_hours }}h
 ExecStart=/usr/bin/docker builder prune -f --filter until={{ docker_prune_keep_hours }}h
+{% if runner_host_maintenance | bool %}
+ExecStart=/usr/bin/find /opt -maxdepth 4 -type f -path /opt/actions-runner*/_diag/*.log -mtime +{{ github_runner_diag_keep_days }} -delete
+{% endif %}
