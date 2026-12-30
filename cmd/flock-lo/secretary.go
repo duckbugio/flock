@@ -982,7 +982,7 @@ func (m *secretaryManager) draft(ctx context.Context, job secretaryJob, incoming
 					result.DurationMS)
 				return "", errors.New("LO secretary agent failed")
 			}
-			final = chat.Final(result)
+			final = chat.Final(result, chat.RunLimits{})
 		case agent.RunError:
 			return "", event.Err
 		case agent.Text, agent.ToolUse, agent.ToolResult:

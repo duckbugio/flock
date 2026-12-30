@@ -1363,28 +1363,66 @@ func assertMarkdownSafe(t *testing.T, line string) {
 	}
 }
 
+// assertCodeSpanSafe checks a message that legitimately carries an inline-code
+// span: every span opens and closes (an even backtick count) and none is broken
+// by a newline, which also ends a code span and would leave the backticks
+// visible. It deliberately asserts LESS than assertMarkdownSafe: a stage line
+// strips every markdown metacharacter from its labels, whereas the turn-limit
+// message interpolates an operator-supplied env-var name that KEEPS "_"
+// (sanitizeEnvName strips only the backtick, because a knob name with its
+// underscores removed names no variable). Inside a code span "_" and "*" are
+// inert, so a realistic name like MAX_TURNS leaves an odd "_" count on a message
+// that is perfectly safe — demanding balance here would fail a correct message
+// and pressure the next reader into stripping "_".
+func assertCodeSpanSafe(t *testing.T, msg string) {
+	t.Helper()
+	parts := strings.Split(msg, "`")
+	if len(parts)%2 == 0 {
+		t.Fatalf("unbalanced backticks in message (%d occurrences): %q", len(parts)-1, msg)
+	}
+	// Odd indices are the contents of a code span: parts[1] sits between the
+	// first and second backtick, parts[3] between the third and fourth, and so on.
+	for i := 1; i < len(parts); i += 2 {
+		if strings.ContainsAny(parts[i], "\n\r") {
+			t.Fatalf("newline inside a code span (%q) breaks it: %q", parts[i], msg)
+		}
+	}
+	// Even indices are OUTSIDE every span, where the metacharacters are NOT inert and
+	// the stage line's balance rule still applies. Only the span interior earned the
+	// exemption above, so anything a future clause interpolates outside one stays held
+	// to it.
+	for i := 0; i < len(parts); i += 2 {
+		for _, meta := range []string{"*", "_", "~", "|"} {
+			if c := strings.Count(parts[i], meta); c%2 != 0 {
+				t.Fatalf("unbalanced %q outside a code span (%d occurrences): %q", meta, c, msg)
+			}
+		}
+	}
+}
+
 func TestFinalSuccess(t *testing.T) {
-	out := Final(&agent.RunResult{Text: "  the answer is 42  ", IsError: false})
+	out := Final(&agent.RunResult{Text: "  the answer is 42  ", IsError: false}, RunLimits{})
 	if out != "the answer is 42" {
 		t.Fatalf("got %q", out)
 	}
 }
 
 func TestFinalErrorResult(t *testing.T) {
-	out := Final(&agent.RunResult{Text: "max turns exceeded", IsError: true})
+	out := Final(&agent.RunResult{Text: "max turns exceeded", IsError: true}, RunLimits{})
 	if !strings.HasPrefix(out, "⚠️") || !strings.Contains(out, "max turns exceeded") {
 		t.Fatalf("error result not flagged: %q", out)
 	}
 
-	empty := Final(&agent.RunResult{Text: "", IsError: true})
+	empty := Final(&agent.RunResult{Text: "", IsError: true}, RunLimits{})
 	if !strings.HasPrefix(empty, "⚠️") {
 		t.Fatalf("empty error result not flagged: %q", empty)
 	}
 
-	// Diagnostic: an empty-bodied error Result surfaces the subtype so the cause
-	// isn't fully opaque.
-	withSub := Final(&agent.RunResult{Text: "", IsError: true, Subtype: "error_max_turns"})
-	if !strings.Contains(withSub, "error_max_turns") {
+	// Diagnostic: the raw subtype survives into the message so the cause isn't
+	// fully opaque, including for the subtype that has dedicated wording
+	// (TestFinalTurnLimitStop covers what that wording says).
+	withSub := Final(&agent.RunResult{Text: "", IsError: true, Subtype: turnLimitSubtype}, RunLimits{})
+	if !strings.Contains(withSub, turnLimitSubtype) {
 		t.Fatalf("empty error result should include the subtype: %q", withSub)
 	}
 	// With no subtype the plain fallback is kept (no empty parentheses).
@@ -1392,11 +1430,189 @@ func TestFinalErrorResult(t *testing.T) {
 		t.Fatalf("empty error result without subtype should use the plain fallback: %q", empty)
 	}
 
-	if got := Final(&agent.RunResult{Text: "", IsError: false}); got != "(empty response)" {
+	if got := Final(&agent.RunResult{Text: "", IsError: false}, RunLimits{}); got != "(empty response)" {
 		t.Fatalf("empty success placeholder: %q", got)
 	}
-	if got := Final(nil); got != "(no result)" {
+	if got := Final(nil, RunLimits{}); got != "(no result)" {
 		t.Fatalf("nil result: %q", got)
+	}
+}
+
+// testMaxTurnsEnv stands in for the deployment's real turn-cap variable. core/chat
+// must never hardcode a provider env name, so the tests do not name one either.
+const testMaxTurnsEnv = "X_MAX_TURNS"
+
+// turnLimitProviderError is what Claude CLI 2.1.294 puts in errors on this stop.
+const turnLimitProviderError = "Reached maximum number of turns (40)"
+
+// turnLimitOpener is the explanation's first clause. It must appear exactly once in
+// every turn-limit message: twice would mean a provider result was echoed alongside
+// it, stating the same fact in two consecutive lines.
+const turnLimitOpener = "The run stopped because it reached its turn limit"
+
+// TestFinalTurnLimitStop covers the terminal message for a run that exhausted the
+// agent turn cap: it states the cause and the cap in force, rules out a failure,
+// keeps the raw subtype, names the knob only when it is known, and drops the
+// provider's boilerplate but nothing else the provider said.
+func TestFinalTurnLimitStop(t *testing.T) {
+	full := RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv}
+	tests := []struct {
+		name    string
+		res     agent.RunResult
+		limits  RunLimits
+		want    []string
+		notWant []string
+		// oddUnderscores marks the case whose text must carry an ODD number of "_",
+		// which assertMarkdownSafe would reject although they are inert in a code span.
+		oddUnderscores bool
+	}{
+		{
+			// The CLI counts one turn past the cap, so its count is never shown.
+			name:   "documented envelope",
+			res:    agent.RunResult{NumTurns: 41, Errors: []string{turnLimitProviderError}},
+			limits: full,
+			want: []string{
+				"(40 turns)", "not a crash, timeout or API error", "restate anything you want continued",
+				"raise `" + testMaxTurnsEnv + "`",
+			},
+			notWant: []string{"41", turnLimitProviderError, "\n"},
+		},
+		{
+			name:    "cap known but provider has no knob",
+			limits:  RunLimits{MaxTurns: 40},
+			want:    []string{"(40 turns)"},
+			notWant: []string{testMaxTurnsEnv, "raise", "`"},
+		},
+		{
+			name:   "knob known but no cap configured",
+			res:    agent.RunResult{NumTurns: 7},
+			limits: RunLimits{MaxTurnsEnv: testMaxTurnsEnv},
+			want: []string{
+				"No turn cap is configured for this bot, so the run was bound by" +
+					" whatever default the provider applies", "`" + testMaxTurnsEnv + "`",
+			},
+			notWant: []string{"0", "7", "raise"},
+		},
+		{
+			name:    "neither cap nor knob known",
+			res:     agent.RunResult{NumTurns: 7},
+			want:    []string{"not a crash, timeout or API error"},
+			notWant: []string{testMaxTurnsEnv, "0", "7", "`"},
+		},
+		{
+			// MaxTurnsEnv is exported, so a backtick or newline in it must not break
+			// the code span.
+			name:    "hostile knob name cannot break the code span",
+			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: "  X`_MAX`_TURNS\n"},
+			want:    []string{"raise `" + testMaxTurnsEnv + "` and restart"},
+			notWant: []string{"X`", "\n"},
+		},
+		{
+			name:           "knob name with an odd underscore count stays safe",
+			limits:         RunLimits{MaxTurns: 40, MaxTurnsEnv: "MAX_TURNS"},
+			want:           []string{"raise `MAX_TURNS`"},
+			oddUnderscores: true,
+		},
+		{
+			name:    "knob name left empty by sanitizing drops the clause",
+			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: " `` "},
+			want:    []string{"(40 turns)"},
+			notWant: []string{"`", "raise"},
+		},
+		{
+			name:    "boilerplate in the result is dropped",
+			res:     agent.RunResult{Text: "Reached the maximum number of turns."},
+			limits:  full,
+			notWant: []string{"maximum number", "\n"},
+		},
+		{
+			name: "anything unexpected is kept below the explanation",
+			res: agent.RunResult{
+				Text:   "partial answer",
+				Errors: []string{turnLimitProviderError, "hook failed"},
+			},
+			limits:  full,
+			want:    []string{"(" + turnLimitSubtype + ")\n\npartial answer\n\nhook failed"},
+			notWant: []string{turnLimitProviderError},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.res.IsError, tt.res.Subtype = true, turnLimitSubtype
+			got := Final(&tt.res, tt.limits)
+			if !strings.HasPrefix(got, "⏹ "+turnLimitOpener) || !strings.Contains(got, "("+turnLimitSubtype+")") {
+				t.Fatalf("Final() = %q, want the explanation first, with the raw subtype", got)
+			}
+			// The cause is stated once and only once, whatever the result carried.
+			if n := strings.Count(got, turnLimitOpener); n != 1 {
+				t.Fatalf("Final() = %q, want the explanation exactly once, got %d", got, n)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("Final() = %q, want it to contain %q", got, want)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if strings.Contains(got, notWant) {
+					t.Fatalf("Final() = %q, want it NOT to contain %q", got, notWant)
+				}
+			}
+			// This message is NOT a stage line: it carries an inline-code span whose
+			// content keeps its underscores on purpose, so only the code-span
+			// invariant applies here (see assertCodeSpanSafe).
+			assertCodeSpanSafe(t, got)
+			if tt.oddUnderscores && strings.Count(got, "_")%2 == 0 {
+				t.Fatalf("Final() = %q, want an ODD underscore count so this case covers what assertMarkdownSafe rejects", got)
+			}
+		})
+	}
+}
+
+// TestFinalKeepsWordingOutsideTurnLimit pins the exact terminal text for every
+// result the turn-limit wording does not own, so threading RunLimits through
+// Final cannot silently reword an unrelated message. The limits must make no
+// difference to any of them.
+func TestFinalKeepsWordingOutsideTurnLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		res  *agent.RunResult
+		want string
+	}{
+		{"success text is trimmed", &agent.RunResult{Text: "  the answer is 42  "}, "the answer is 42"},
+		{"empty success", &agent.RunResult{}, "(empty response)"},
+		{"nil result", nil, "(no result)"},
+		{"error with text", &agent.RunResult{Text: "boom", IsError: true}, "⚠️ boom"},
+		{"error without subtype", &agent.RunResult{IsError: true}, "⚠️ the run ended with an error"},
+		{
+			// Another subtype's cause cannot be stated truthfully, so it keeps the
+			// generic message with the raw token appended.
+			"other error subtype",
+			&agent.RunResult{IsError: true, Subtype: "error_during_execution"},
+			"⚠️ the run ended with an error (error_during_execution)",
+		},
+		{
+			"provider errors stand in for a missing text",
+			&agent.RunResult{IsError: true, Subtype: "error_during_execution", Errors: []string{"no conversation", "exit 1"}},
+			"⚠️ the run ended with an error (error_during_execution): no conversation\nexit 1",
+		},
+		{
+			"text wins over provider errors",
+			&agent.RunResult{IsError: true, Text: "boom", Errors: []string{"other"}},
+			"⚠️ boom",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Final(tt.res, RunLimits{}); got != tt.want {
+				t.Fatalf("Final() with zero limits = %q, want %q", got, tt.want)
+			}
+			limits := RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv}
+			if got := Final(tt.res, limits); got != tt.want {
+				t.Fatalf("Final() with limits = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 

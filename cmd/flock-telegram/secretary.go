@@ -781,7 +781,7 @@ func (m *secretaryManager) resultText(chatKey string, ownerID int64, resuming bo
 		logSecretaryRunFailure(chatKey, ownerID, res)
 		return "", errSecretaryAIRunFailed
 	}
-	return chat.Final(res), nil
+	return chat.Final(res, chat.RunLimits{}), nil
 }
 
 // Keep provider failure details in the owner's bot logs without copying the

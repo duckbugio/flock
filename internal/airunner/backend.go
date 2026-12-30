@@ -24,6 +24,9 @@ type Provider interface {
 	Validate(cfg config.Config) error
 	Build(cfg config.Config) (agent.Runner, agent.Options, error)
 	Aliases() []string
+	// TurnLimitEnv names the environment variable behind the agent turn cap this
+	// provider's Build sets, or "" when it sets none.
+	TurnLimitEnv() string
 }
 
 // Registry maps AI_BACKEND names and aliases to providers.
@@ -106,9 +109,10 @@ func normalizeProviderName(name string) string {
 
 type claudeProvider struct{}
 
-func (claudeProvider) Name() string        { return config.AIBackendClaude }
-func (claudeProvider) DisplayName() string { return "Claude CLI" }
-func (claudeProvider) Aliases() []string   { return []string{"claude-cli"} }
+func (claudeProvider) Name() string         { return config.AIBackendClaude }
+func (claudeProvider) DisplayName() string  { return "Claude CLI" }
+func (claudeProvider) Aliases() []string    { return []string{"claude-cli"} }
+func (claudeProvider) TurnLimitEnv() string { return config.ClaudeMaxTurnsEnv }
 func (claudeProvider) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		ResumeSessions:       true,
@@ -133,11 +137,24 @@ func (claudeProvider) Build(cfg config.Config) (agent.Runner, agent.Options, err
 	}, nil
 }
 
+// TurnLimitEnv names the environment variable that configures the agent turn cap
+// for the given AI_BACKEND name or alias, or "" when that provider has no such
+// knob. An empty name resolves to the default provider, exactly as an unset
+// AI_BACKEND does; an unrecognized one yields "" rather than a guess.
+func TurnLimitEnv(provider string) string {
+	p, err := DefaultRegistry().Provider(provider)
+	if err != nil {
+		return ""
+	}
+	return p.TurnLimitEnv()
+}
+
 type codexProvider struct{}
 
-func (codexProvider) Name() string        { return config.AIBackendCodex }
-func (codexProvider) DisplayName() string { return "Codex CLI" }
-func (codexProvider) Aliases() []string   { return []string{"codex-cli"} }
+func (codexProvider) Name() string         { return config.AIBackendCodex }
+func (codexProvider) DisplayName() string  { return "Codex CLI" }
+func (codexProvider) Aliases() []string    { return []string{"codex-cli"} }
+func (codexProvider) TurnLimitEnv() string { return "" }
 func (codexProvider) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		ResumeSessions:       true,
@@ -176,9 +193,10 @@ func (codexProvider) Build(cfg config.Config) (agent.Runner, agent.Options, erro
 
 type openAICompatProvider struct{}
 
-func (openAICompatProvider) Name() string        { return config.AIBackendOpenAICompat }
-func (openAICompatProvider) DisplayName() string { return "OpenAI-compatible API" }
-func (openAICompatProvider) Aliases() []string   { return []string{"openai", "openai-compatible-api"} }
+func (openAICompatProvider) Name() string         { return config.AIBackendOpenAICompat }
+func (openAICompatProvider) DisplayName() string  { return "OpenAI-compatible API" }
+func (openAICompatProvider) Aliases() []string    { return []string{"openai", "openai-compatible-api"} }
+func (openAICompatProvider) TurnLimitEnv() string { return "" }
 func (openAICompatProvider) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		StreamEvents:  true,

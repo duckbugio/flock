@@ -167,9 +167,12 @@ func run() int {
 		PostRun:    postRun,
 		StarNudge:  buildStarNudge(cfg, logger),
 		Opts:       opts,
-		Timeout:    cfg.ClaudeTimeout(),
-		RetryAfter: lo.RetryAfter,
-		Logger:     logger,
+		// Let a turn-limit stop name the knob that raises the cap. Empty for a
+		// provider that applies no turn cap, which keeps the knob out of the message.
+		MaxTurnsEnv: airunner.TurnLimitEnv(provider.Name),
+		Timeout:     cfg.ClaudeTimeout(),
+		RetryAfter:  lo.RetryAfter,
+		Logger:      logger,
 	})
 	// Replay before any background or user submissions can enter the dispatcher.
 	resumePending(ctx, transport, svc, pendings, logger)
