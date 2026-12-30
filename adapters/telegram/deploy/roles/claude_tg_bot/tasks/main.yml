@@ -82,7 +82,7 @@
     state: started
     enabled: true
 
-# ───────────────────────── Runner host disk maintenance ─────────────────────────
+# ───────────────────────── Docker auto-prune (systemd timer) ─────────────────────────
 - name: Install Docker auto-prune systemd units
   when: enable_docker_prune | bool
   tags: [maintenance]
@@ -99,6 +99,21 @@
         dest: /etc/systemd/system/docker-prune.timer
         mode: "0644"
 
+    - name: Enable + start the docker-prune timer
+      ansible.builtin.systemd:
+        name: docker-prune.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
+
+# ───────────────────────── Runner host disk maintenance (opt-in) ─────────────────────────
+- name: Install runner host disk maintenance
+  when:
+    - runner_host_maintenance | bool
+    - enable_docker_prune | bool
+  tags: [maintenance]
+  block:
     - name: Render Docker prune pressure service unit
       ansible.builtin.template:
         src: docker-prune-pressure.service.j2
@@ -124,16 +139,13 @@
         mode: "0644"
       notify: Restart systemd-journald
 
-    - name: Enable and restart Docker maintenance timers
+    - name: Enable + start the docker-prune pressure timer
       ansible.builtin.systemd:
-        name: "{{ item }}"
+        name: docker-prune-pressure.timer
         enabled: true
-        state: restarted
+        state: started
         daemon_reload: true
       when: not ansible_check_mode
-      loop:
-        - docker-prune.timer
-        - docker-prune-pressure.timer
 
 # ───────────────────────── app deploy ─────────────────────────
 - name: Create application directory
