@@ -51,6 +51,9 @@ type RunResult struct {
 	DurationMS int64
 	IsError    bool
 	Subtype    string
+	// Errors carries the provider's own messages for an error result, which may
+	// arrive without any Text.
+	Errors []string
 	// TerminalReason and APIErrorStatus carry structured failure details when
 	// the provider exposes them; they contain no conversation text.
 	TerminalReason string

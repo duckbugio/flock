@@ -844,6 +844,11 @@ func (p *Progress) Frame() string {
 // so it is the only one with dedicated wording.
 const turnLimitSubtype = "error_max_turns"
 
+// turnLimitBoilerplate matches the fixed sentence the Claude CLI reports for
+// turnLimitSubtype: "Reached maximum number of turns (40)". It only restates the
+// explanation's own first sentence.
+var turnLimitBoilerplate = regexp.MustCompile(`^Reached (the )?maximum number of turns( \(\d+\))?\.?$`)
+
 // RunLimits carries the run-level caps the terminal renderer needs to explain a
 // stop that was caused by a configured limit rather than by a failure. The zero
 // value means "unknown": the renderer then omits every clause it cannot state
@@ -870,7 +875,11 @@ func Final(res *agent.RunResult, limits RunLimits) string {
 	}
 	text := strings.TrimSpace(res.Text)
 	if res.IsError {
-		return "⚠️ " + errorBody(res, limits, text)
+		if res.Subtype == turnLimitSubtype {
+			// A configured cutoff, not a failure: same sign as the completion notice.
+			return "⏹ " + turnLimitBody(res, limits, text)
+		}
+		return "⚠️ " + errorBody(res, text)
 	}
 	if text == "" {
 		return "(empty response)"
@@ -878,40 +887,50 @@ func Final(res *agent.RunResult, limits RunLimits) string {
 	return text
 }
 
-// errorBody renders the terminal message body (everything after the warning sign)
-// for an error result, where text is the result's already-trimmed text. Only a
-// subtype whose cause we can state truthfully gets dedicated wording; every other
-// one keeps the generic message with the raw subtype appended, so the cause is at
-// least not fully opaque.
-func errorBody(res *agent.RunResult, limits RunLimits, text string) string {
-	switch res.Subtype {
-	case turnLimitSubtype:
-		// The result text this subtype carries is a fixed boilerplate sentence from the
-		// provider ("Reached the maximum number of turns." — see
-		// core/claude/testdata/error.jsonl) that states exactly what the explanation's
-		// own first sentence states, minus the actionable knob and the raw subtype
-		// token. Echoing it would open the message with a duplicate of its own next
-		// line, so it is dropped. The rule is gated on the SUBTYPE, never on matching
-		// the sentence: a reworded boilerplate must not start leaking back in, and
-		// every OTHER subtype still keeps whatever text came with the result.
-		return turnLimitExplanation(res, limits)
-	default:
-		if text != "" {
-			return text
+// turnLimitBody renders the explanation for a turn-limit stop, followed by
+// whatever else the provider reported. Only its known boilerplate is dropped:
+// anything unexpected may be a partial answer or a diagnostic that appears nowhere
+// else, so it is kept.
+func turnLimitBody(res *agent.RunResult, limits RunLimits, text string) string {
+	blocks := []string{turnLimitExplanation(limits)}
+	for _, extra := range append([]string{text}, res.Errors...) {
+		extra = strings.TrimSpace(extra)
+		if extra != "" && !turnLimitBoilerplate.MatchString(extra) {
+			blocks = append(blocks, extra)
 		}
-		if res.Subtype != "" {
-			return "the run ended with an error (" + res.Subtype + ")"
-		}
-		return "the run ended with an error"
 	}
+	return strings.Join(blocks, "\n\n")
 }
+
+// errorBody renders the terminal message body (everything after the warning sign)
+// for any other error result, where text is the result's already-trimmed text.
+// Without text it falls back to a generic message with the raw subtype and the
+// provider's own errors appended, so the cause is not opaque.
+func errorBody(res *agent.RunResult, text string) string {
+	if text != "" {
+		return text
+	}
+	body := "the run ended with an error"
+	if res.Subtype != "" {
+		body += " (" + res.Subtype + ")"
+	}
+	if details := strings.TrimSpace(strings.Join(res.Errors, "\n")); details != "" {
+		body += ": " + truncateRunes(details, maxErrorDetailRunes)
+	}
+	return body
+}
+
+// maxErrorDetailRunes bounds the provider errors appended to a generic failure.
+const maxErrorDetailRunes = 1000
 
 // envNameMeta is the set of characters stripped from an operator-supplied env-var
 // name before it is rendered inside an inline-code span (see sanitizeEnvName).
 // Only the backtick can escape such a span: every other markdown metacharacter is
 // inert between backticks, both on the rich-markdown path and on the legacy
 // MarkdownToHTML one (which stashes and HTML-escapes code spans before any
-// formatting pass runs). The set is deliberately NARROWER than stageLabelMeta,
+// formatting pass runs). VK has no parse mode, so there the backticks show
+// literally around the name; that is accepted, as for every other code span core
+// emits. The set is deliberately NARROWER than stageLabelMeta,
 // which strips "_" — legal and common in an env var name, so reusing it here would
 // print a knob that does not exist.
 const envNameMeta = "`"
@@ -934,19 +953,14 @@ func sanitizeEnvName(name string) string {
 // raises it — reporting the value actually in force rather than any default, since
 // deployments override it. Every clause whose limit is unknown is dropped, so a
 // zero RunLimits still yields a truthful (if shorter) message.
-func turnLimitExplanation(res *agent.RunResult, limits RunLimits) string {
+func turnLimitExplanation(limits RunLimits) string {
 	// strings.Builder writes never return an error, so the results are discarded.
 	var b strings.Builder
 	_, _ = b.WriteString("The run stopped because it reached its turn limit")
-	// num_turns is the provider's own counter and its semantics are unverified: it
-	// can both undershoot and exceed the cap. The sentence already states that the
-	// cap was reached, so a count that disagrees with it reads as a bug ("3 of 40
-	// turns" as much as "501 of 250 turns"). The count is therefore rendered ONLY
-	// when it corroborates the cap exactly and is silently omitted otherwise — the
-	// sentence stands on its own without it. A positive cap is still required so an
-	// unknown cap (0) can never be corroborated by a zero count.
-	if limits.MaxTurns > 0 && res.NumTurns == limits.MaxTurns {
-		_, _ = b.WriteString(" (" + strconv.Itoa(res.NumTurns) + " of " + strconv.Itoa(limits.MaxTurns) + " turns)")
+	// The cap is stated, never the reported num_turns: Claude CLI 2.1.294 counts one
+	// past it on this stop (cap 3 reports 4), and "4 of 3 turns" reads as a bug.
+	if limits.MaxTurns > 0 {
+		_, _ = b.WriteString(" (" + strconv.Itoa(limits.MaxTurns) + " turns)")
 	}
 	_, _ = b.WriteString(" — not a crash, timeout or API error.")
 	// Workspace state survives, but the run's conversation context may not: a
@@ -962,8 +976,7 @@ func turnLimitExplanation(res *agent.RunResult, limits RunLimits) string {
 	// by sanitizing names nothing and drops the clause with it.
 	if env := sanitizeEnvName(limits.MaxTurnsEnv); env != "" {
 		if limits.MaxTurns > 0 {
-			_, _ = b.WriteString(" To allow longer runs, raise `" + env + "` (current: " +
-				strconv.Itoa(limits.MaxTurns) + ") and restart the bot.")
+			_, _ = b.WriteString(" To allow longer runs, raise `" + env + "` and restart the bot.")
 		} else {
 			// Still nothing is claimed about WHAT the provider's fallback cap is — that
 			// behaviour is unverified — only that the limit which bound this run was not

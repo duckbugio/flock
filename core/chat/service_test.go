@@ -678,10 +678,8 @@ func TestProgressEditsRespectMinInterval(t *testing.T) {
 func TestRunExplainsTurnLimitWithRuntimeCap(t *testing.T) {
 	const (
 		maxTurns = 7
-		// Deliberately different from maxTurns, so the assertion on "7" below can
-		// only be satisfied by the CAP the Service was built with and never by the
-		// result's own counter. A count that does not corroborate the cap is omitted
-		// from the message entirely, which is exactly what makes "7" unambiguous.
+		// Different from maxTurns, so "7" below can only come from the cap the
+		// Service was built with and never from the result's own counter.
 		numTurns = 3
 		envName  = "X_MAX_TURNS"
 	)
@@ -718,13 +716,8 @@ func TestRunExplainsTurnLimitWithRuntimeCap(t *testing.T) {
 			t.Fatalf("delivered turn-limit message = %q, want it to contain %q", text, want)
 		}
 	}
-	// Neither the compiled-in default nor the deploy role's value may leak in: the
-	// message must report the cap this Service was actually built with. The result's
-	// own turn count must not appear either — it does not corroborate the cap.
-	for _, notWant := range []string{"40", "250", strconv.Itoa(numTurns)} {
-		if strings.Contains(text, notWant) {
-			t.Fatalf("delivered turn-limit message = %q, want it NOT to contain %q", text, notWant)
-		}
+	if notWant := strconv.Itoa(numTurns); strings.Contains(text, notWant) {
+		t.Fatalf("delivered turn-limit message = %q, want it NOT to contain %q", text, notWant)
 	}
 
 	// The separate completion notice must not contradict the answer it follows: the

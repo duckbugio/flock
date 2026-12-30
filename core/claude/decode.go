@@ -14,6 +14,7 @@ type envelope struct {
 	Message        *messageBody `json:"message"`
 	IsError        bool         `json:"is_error"` //nolint:tagliatelle // Claude CLI emits snake_case.
 	Result         string       `json:"result"`
+	Errors         []string     `json:"errors"`           // error subtypes carry this instead of result
 	NumTurns       int          `json:"num_turns"`        //nolint:tagliatelle // Claude CLI emits snake_case.
 	CostUSD        float64      `json:"total_cost_usd"`   //nolint:tagliatelle // Claude CLI emits snake_case.
 	Duration       int64        `json:"duration_ms"`      //nolint:tagliatelle // Claude CLI emits snake_case.
@@ -72,6 +73,7 @@ func decode(line []byte) ([]Event, bool) {
 			DurationMS:     env.Duration,
 			IsError:        env.IsError,
 			Subtype:        env.Subtype,
+			Errors:         env.Errors,
 			TerminalReason: env.TerminalReason,
 			APIErrorStatus: env.APIErrorStatus,
 		}

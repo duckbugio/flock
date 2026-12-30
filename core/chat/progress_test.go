@@ -1442,11 +1442,8 @@ func TestFinalErrorResult(t *testing.T) {
 // must never hardcode a provider env name, so the tests do not name one either.
 const testMaxTurnsEnv = "X_MAX_TURNS"
 
-// turnLimitProviderText is the result text a real provider ships with an
-// error_max_turns envelope, copied verbatim from core/claude/testdata/error.jsonl
-// (which also reports num_turns 5). It is fixed boilerplate that says what the
-// explanation says, which is why the message does not echo it back.
-const turnLimitProviderText = "Reached the maximum number of turns."
+// turnLimitProviderError is what Claude CLI 2.1.294 puts in errors on this stop.
+const turnLimitProviderError = "Reached maximum number of turns (40)"
 
 // turnLimitOpener is the explanation's first clause. It must appear exactly once in
 // every turn-limit message: twice would mean a provider result was echoed alongside
@@ -1454,153 +1451,98 @@ const turnLimitProviderText = "Reached the maximum number of turns."
 const turnLimitOpener = "The run stopped because it reached its turn limit"
 
 // TestFinalTurnLimitStop covers the terminal message for a run that exhausted the
-// agent turn cap. It must state the cause, rule out a crash/timeout/API error,
-// keep the raw subtype token, and name the knob plus the value actually in force —
-// each clause appearing exactly when the limit behind it is known. The reported
-// turn count rides along ONLY when it equals the cap (num_turns semantics are
-// unverified, so a count that contradicts the sentence is dropped, not shown), the
-// provider's own result text is never echoed alongside it (it only restates the
-// cause), and the knob name — operator-supplied — can never break out of its code
-// span.
+// agent turn cap: it states the cause and the cap in force, rules out a failure,
+// keeps the raw subtype, names the knob only when it is known, and drops the
+// provider's boilerplate but nothing else the provider said.
 func TestFinalTurnLimitStop(t *testing.T) {
+	full := RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv}
 	tests := []struct {
 		name    string
-		res     *agent.RunResult
+		res     agent.RunResult
 		limits  RunLimits
 		want    []string
 		notWant []string
-		// oddUnderscores marks the case that exists to prove this message is checked
-		// as a code span rather than for emphasis balance: its rendered text must
-		// carry an ODD number of "_", which assertMarkdownSafe (right for a stage
-		// line) would reject even though every "_" here is inert.
+		// oddUnderscores marks the case whose text must carry an ODD number of "_",
+		// which assertMarkdownSafe would reject although they are inert in a code span.
 		oddUnderscores bool
 	}{
 		{
-			// The count corroborates the cap exactly, so it is safe to show.
-			name:   "reported turns match the cap",
-			res:    &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
-			limits: RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv},
+			// The CLI counts one turn past the cap, so its count is never shown.
+			name:   "documented envelope",
+			res:    agent.RunResult{NumTurns: 41, Errors: []string{turnLimitProviderError}},
+			limits: full,
 			want: []string{
-				"turn limit", "not a crash, timeout or API error", "restate anything you want continued",
-				"(40 of 40 turns)", "`" + testMaxTurnsEnv + "`", "current: 40", turnLimitSubtype,
+				"(40 turns)", "not a crash, timeout or API error", "restate anything you want continued",
+				"raise `" + testMaxTurnsEnv + "`",
 			},
-			// A stopped run's session is cleared when it was resuming, so the message
-			// must not promise the next one picks up where this one left off.
-			notWant: []string{"starts a new run"},
-		},
-		{
-			// num_turns semantics are unverified and the counter can undershoot the
-			// cap; "3 of 40 turns" under a sentence that says the cap was reached reads
-			// as a bug, so the count is dropped while the cap itself still shows.
-			name:    "reported turns fall short of the cap",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 3},
-			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv},
-			want:    []string{"turn limit", "`" + testMaxTurnsEnv + "`", "current: 40", turnLimitSubtype},
-			notWant: []string{" of ", "3"},
-		},
-		{
-			// The same counter can also exceed the cap: "501 of 250" reads as a bug too.
-			name:    "reported turns exceed the cap",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 501},
-			limits:  RunLimits{MaxTurns: 250, MaxTurnsEnv: testMaxTurnsEnv},
-			want:    []string{"turn limit", "current: 250", turnLimitSubtype},
-			notWant: []string{"501", " of "},
-		},
-		{
-			name:    "no turn count reported",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype},
-			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv},
-			want:    []string{"turn limit", "current: 40", turnLimitSubtype},
-			notWant: []string{" of "},
+			notWant: []string{"41", turnLimitProviderError, "\n"},
 		},
 		{
 			name:    "cap known but provider has no knob",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
 			limits:  RunLimits{MaxTurns: 40},
-			want:    []string{"turn limit", "not a crash, timeout or API error", "(40 of 40 turns)", turnLimitSubtype},
-			notWant: []string{testMaxTurnsEnv, "current:", "`"},
+			want:    []string{"(40 turns)"},
+			notWant: []string{testMaxTurnsEnv, "raise", "`"},
 		},
 		{
-			// No cap is configured, so never print a cap of 0 and never corroborate it
-			// with a count: only the knob to set is actionable here. The clause also has
-			// to say WHOSE limit then bound the run, or it contradicts the opening
-			// sentence — without claiming to know what that limit is.
 			name:   "knob known but no cap configured",
-			res:    &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 7},
+			res:    agent.RunResult{NumTurns: 7},
 			limits: RunLimits{MaxTurnsEnv: testMaxTurnsEnv},
 			want: []string{
-				"turn limit", "No turn cap is configured for this bot, so the run was bound by" +
-					" whatever default the provider applies", "`" + testMaxTurnsEnv + "`", turnLimitSubtype,
+				"No turn cap is configured for this bot, so the run was bound by" +
+					" whatever default the provider applies", "`" + testMaxTurnsEnv + "`",
 			},
-			notWant: []string{"0", "7", "current:", " of ", "raise"},
+			notWant: []string{"0", "7", "raise"},
 		},
 		{
 			name:    "neither cap nor knob known",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 7},
-			limits:  RunLimits{},
-			want:    []string{"turn limit", "not a crash, timeout or API error", turnLimitSubtype},
-			notWant: []string{testMaxTurnsEnv, "current:", " of ", "0", "7", "`"},
+			res:     agent.RunResult{NumTurns: 7},
+			want:    []string{"not a crash, timeout or API error"},
+			notWant: []string{testMaxTurnsEnv, "0", "7", "`"},
 		},
 		{
-			// chat.Config.MaxTurnsEnv is exported, so the knob name is whatever an
-			// embedder set: a backtick in it would leave an odd count and take the
-			// WHOLE message off the rich-markdown path. Backticks are stripped and
-			// surrounding whitespace/newlines collapsed, so the code span always closes.
+			// MaxTurnsEnv is exported, so a backtick or newline in it must not break
+			// the code span.
 			name:    "hostile knob name cannot break the code span",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
 			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: "  X`_MAX`_TURNS\n"},
-			want:    []string{"raise `" + testMaxTurnsEnv + "` (current: 40)", turnLimitSubtype},
+			want:    []string{"raise `" + testMaxTurnsEnv + "` and restart"},
 			notWant: []string{"X`", "\n"},
 		},
 		{
-			// The everyday case the code span exists for: "_" is legal in an env var
-			// name and sanitizeEnvName keeps it (a name with its underscores removed
-			// names no variable), so a realistic knob leaves an odd "_" count in the
-			// message. That is safe — the underscores sit inside a code span, where
-			// they are inert — and the assertion below must not demand otherwise.
 			name:           "knob name with an odd underscore count stays safe",
-			res:            &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
 			limits:         RunLimits{MaxTurns: 40, MaxTurnsEnv: "MAX_TURNS"},
-			want:           []string{"raise `MAX_TURNS` (current: 40)", turnLimitSubtype},
+			want:           []string{"raise `MAX_TURNS`"},
 			oddUnderscores: true,
 		},
 		{
-			// A knob name that is nothing BUT metacharacters names no variable, so the
-			// clause is dropped rather than rendered as empty backticks.
 			name:    "knob name left empty by sanitizing drops the clause",
-			res:     &agent.RunResult{IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
 			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: " `` "},
-			want:    []string{"turn limit", "(40 of 40 turns)", turnLimitSubtype},
-			notWant: []string{"`", "current:", "raise"},
+			want:    []string{"(40 turns)"},
+			notWant: []string{"`", "raise"},
 		},
 		{
-			// The realistic payload: the provider fills the result with fixed boilerplate
-			// for this subtype. It states exactly what the explanation's first sentence
-			// states, so echoing it would open the message with a duplicate of its own
-			// next line — the explanation stands alone instead.
-			name:    "provider boilerplate is not echoed back",
-			res:     &agent.RunResult{Text: turnLimitProviderText, IsError: true, Subtype: turnLimitSubtype, NumTurns: 5},
-			limits:  RunLimits{MaxTurns: 5, MaxTurnsEnv: testMaxTurnsEnv},
-			want:    []string{"⚠️ " + turnLimitOpener, "(5 of 5 turns)", "current: 5", turnLimitSubtype},
-			notWant: []string{turnLimitProviderText},
+			name:    "boilerplate in the result is dropped",
+			res:     agent.RunResult{Text: "Reached the maximum number of turns."},
+			limits:  full,
+			notWant: []string{"maximum number", "\n"},
 		},
 		{
-			// The rule is gated on the subtype, not on matching the boilerplate sentence,
-			// so ANY text arriving with this subtype is dropped and a reworded provider
-			// message cannot start leaking back in.
-			name:    "result text is dropped whatever it says",
-			res:     &agent.RunResult{Text: "partial answer", IsError: true, Subtype: turnLimitSubtype, NumTurns: 40},
-			limits:  RunLimits{MaxTurns: 40, MaxTurnsEnv: testMaxTurnsEnv},
-			want:    []string{"⚠️ " + turnLimitOpener, "current: 40", turnLimitSubtype},
-			notWant: []string{"partial answer"},
+			name: "anything unexpected is kept below the explanation",
+			res: agent.RunResult{
+				Text:   "partial answer",
+				Errors: []string{turnLimitProviderError, "hook failed"},
+			},
+			limits:  full,
+			want:    []string{"(" + turnLimitSubtype + ")\n\npartial answer\n\nhook failed"},
+			notWant: []string{turnLimitProviderError},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := Final(tt.res, tt.limits)
-			if !strings.HasPrefix(got, "⚠️") {
-				t.Fatalf("turn-limit stop not flagged: %q", got)
+			tt.res.IsError, tt.res.Subtype = true, turnLimitSubtype
+			got := Final(&tt.res, tt.limits)
+			if !strings.HasPrefix(got, "⏹ "+turnLimitOpener) || !strings.Contains(got, "("+turnLimitSubtype+")") {
+				t.Fatalf("Final() = %q, want the explanation first, with the raw subtype", got)
 			}
 			// The cause is stated once and only once, whatever the result carried.
 			if n := strings.Count(got, turnLimitOpener); n != 1 {
@@ -1648,6 +1590,16 @@ func TestFinalKeepsWordingOutsideTurnLimit(t *testing.T) {
 			"other error subtype",
 			&agent.RunResult{IsError: true, Subtype: "error_during_execution"},
 			"⚠️ the run ended with an error (error_during_execution)",
+		},
+		{
+			"provider errors stand in for a missing text",
+			&agent.RunResult{IsError: true, Subtype: "error_during_execution", Errors: []string{"no conversation", "exit 1"}},
+			"⚠️ the run ended with an error (error_during_execution): no conversation\nexit 1",
+		},
+		{
+			"text wins over provider errors",
+			&agent.RunResult{IsError: true, Text: "boom", Errors: []string{"other"}},
+			"⚠️ boom",
 		},
 	}
 
