@@ -4,9 +4,13 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +24,19 @@ import (
 // non-Telegram binary (e.g. cmd/duck-vk) can share the same Config without
 // demanding the Telegram token.
 var ErrMissingTelegramToken = errors.New("TELEGRAM_BOT_TOKEN is required")
+
+// Bot role names supported by the workspace agreement.
+const (
+	BotRoleDeveloper = "developer"
+	BotRoleAssistant = "assistant"
+)
+
+// Telegram business-message behaviors.
+const (
+	SecretaryModeOff      = "off"
+	SecretaryModeApproval = "approval"
+	SecretaryModeAuto     = "auto"
+)
 
 // ErrMissingVKToken is returned by ValidateVK when VK_BOT_TOKEN is unset.
 var ErrMissingVKToken = errors.New("VK_BOT_TOKEN is required")
@@ -94,9 +111,25 @@ const ClaudeMaxTurnsEnv = "CLAUDE_MAX_TURNS"
 // deployment need not set TELEGRAM_BOT_TOKEN and vice versa, while the shared
 // core config is parsed once and reused.
 type Config struct {
+	// LO uses its own credentials and user-ID namespace; no Telegram defaults apply.
+	LOBotToken     string  `env:"LO_BOT_TOKEN"`
+	LOAPIURL       string  `env:"LO_API_URL"`
+	LOAllowedUsers []int64 `env:"LO_ALLOWED_USERS" envSeparator:","`
+	LOEnableDrafts bool    `env:"LO_ENABLE_DRAFTS" envDefault:"false"`
+	// LOEnableKeyboards requires public inline keyboards and atomic editMessageText reply_markup support.
+	LOEnableKeyboards bool `env:"LO_ENABLE_KEYBOARDS" envDefault:"false"`
+	// LOEnableDocuments turns on file delivery to LO. Opt-in because sendDocument is a
+	// platform method a deployment may predate: with it off the agent's files stay in the
+	// workspace instead of being promised and then refused.
+	LOEnableDocuments  bool `env:"LO_ENABLE_DOCUMENTS" envDefault:"false"`
+	LORegisterCommands bool `env:"LO_REGISTER_COMMANDS" envDefault:"false"`
+
 	// Telegram (cmd/flock-telegram). Validated by ValidateTelegram, not env-required.
 	TelegramBotToken    string `env:"TELEGRAM_BOT_TOKEN"`
 	TelegramBotUsername string `env:"TELEGRAM_BOT_USERNAME"`
+	// SecretaryMode controls Telegram Business and native LO secretary message handling. The selected
+	// AI_BACKEND and its model generate replies. Supported: off, approval, auto.
+	SecretaryMode string `env:"SECRETARY_MODE" envDefault:"off"`
 
 	// Telegram user IDs allowed to use the bot (comma-separated).
 	AllowedUsers []int64 `env:"ALLOWED_USERS" envSeparator:","`
@@ -164,9 +197,13 @@ type Config struct {
 	ClaudeTimeoutSeconds int `env:"CLAUDE_TIMEOUT_SECONDS" envDefault:"32400"`
 
 	// Workspace + behavior.
-	ApprovedDirectory     string `env:"APPROVED_DIRECTORY" envDefault:"/workspace"`
-	LogLevel              string `env:"LOG_LEVEL" envDefault:"INFO"`
-	MaxConcurrentChatRuns int    `env:"MAX_CONCURRENT_CHAT_RUNS" envDefault:"4"`
+	ApprovedDirectory string `env:"APPROVED_DIRECTORY" envDefault:"/workspace"`
+	// SecretaryWorkspaceDir is a separate persistent root for Business chat workspaces.
+	SecretaryWorkspaceDir   string `env:"SECRETARY_WORKSPACE_DIR" envDefault:"/workspace-business"`
+	LOSecretaryTemplatePath string `env:"LO_SECRETARY_TEMPLATE_PATH" envDefault:"/opt/duck/CLAUDE.secretary-lo.md.tmpl"`
+	SecretaryTemplatePath   string `env:"SECRETARY_TEMPLATE_PATH" envDefault:"/opt/duck/CLAUDE.secretary.md.tmpl"`
+	LogLevel                string `env:"LOG_LEVEL" envDefault:"INFO"`
+	MaxConcurrentChatRuns   int    `env:"MAX_CONCURRENT_CHAT_RUNS" envDefault:"4"`
 
 	// ShutdownDrainSeconds bounds the graceful-drain window on SIGTERM: how long
 	// the dispatcher WAITS for in-flight runs to finish on their own before
@@ -303,13 +340,19 @@ type Config struct {
 	FollowupStorePath  string `env:"FOLLOWUP_STORE_PATH"`
 	EnablePromiseNudge bool   `env:"ENABLE_PROMISE_NUDGE" envDefault:"true"`
 
-	// DuckBug MCP: wire the DuckBug (error & log monitoring) MCP server into
-	// every Claude run so the team can read the project's live errors/logs. The
+	// DuckBug MCP: wire the errors, logs and approved knowledge MCP server into
+	// every Claude run with the token's capabilities and scope. The
 	// TOKEN is the on/off switch (a sk-duck-api01-… API token from the DuckBug
 	// UI); the URL defaults to the cloud endpoint and self-hosted deployments
 	// override it with <their-duckbug>/api/mcp.
 	DuckBugMCPToken string `env:"DUCKBUG_MCP_TOKEN"`
 	DuckBugMCPURL   string `env:"DUCKBUG_MCP_URL" envDefault:"https://duckbug.io/api/mcp"`
+
+	// BotRole selects the direct-chat workflow; secretary transport rules remain separate.
+	BotRole string `env:"BOT_ROLE" envDefault:"developer"`
+	// BotOwnerInstructions are literal owner-provided preferences, never credentials.
+	BotOwnerInstructions  string `env:"BOT_OWNER_INSTRUCTIONS"`
+	AssistantTemplatePath string `env:"ASSISTANT_TEMPLATE_PATH" envDefault:"/opt/duck/CLAUDE.assistant.md.tmpl"`
 
 	// Source paths for the shared team config baked into the image (see the
 	// Dockerfile's /opt/duck layout). Rendered per chat by core/workspace.
@@ -394,7 +437,61 @@ func Load() (Config, error) {
 	if err := env.Parse(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
+	if err := cfg.ValidateBotInstructions(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+// ValidateBotInstructions bounds owner configuration without reflecting its content in errors.
+func (c Config) ValidateBotInstructions() error {
+	switch c.BotRole {
+	case "", BotRoleDeveloper, BotRoleAssistant:
+	default:
+		return errors.New("BOT_ROLE must be developer or assistant")
+	}
+	if len(c.BotOwnerInstructions) > 8<<10 || strings.ContainsFunc(c.BotOwnerInstructions, func(r rune) bool {
+		return (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f
+	}) {
+		return errors.New("BOT_OWNER_INSTRUCTIONS exceeds 8 KiB or contains unsupported control characters")
+	}
+	return nil
+}
+
+// WorkspaceTemplatePath selects the assistant agreement without replacing developer defaults.
+func (c Config) WorkspaceTemplatePath() string {
+	if c.BotRole == BotRoleAssistant {
+		return c.AssistantTemplatePath
+	}
+	return c.TeamTemplatePath
+}
+
+// WorkspaceInstructionsName selects the agreement recognized by the configured CLI.
+func (c Config) WorkspaceInstructionsName() string {
+	if backend, _ := c.AIBackendName(); backend == AIBackendCodex {
+		return "AGENTS.md"
+	}
+	return "CLAUDE.md"
+}
+
+// AgentSessionRevision starts fresh sessions after role, instructions or knowledge access changes.
+// The revision is opaque; credentials and owner instructions are never emitted.
+func (c Config) AgentSessionRevision() string {
+	backend, _ := c.AIBackendName()
+	if backend == AIBackendClaude && (c.BotRole == "" || c.BotRole == BotRoleDeveloper) &&
+		c.BotOwnerInstructions == "" && c.DuckBugMCPToken == "" {
+		return ""
+	}
+	role := c.BotRole
+	if role == "" {
+		role = BotRoleDeveloper
+	}
+	data := []byte(fmt.Sprintf("%q", []string{
+		backend, role, c.BotOwnerInstructions,
+		c.DuckBugMCPURL, c.DuckBugMCPToken,
+	}))
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
 }
 
 // AIBackendName normalizes AI_BACKEND. The bool is false for unknown values; the
@@ -511,6 +608,12 @@ func (c Config) ValidateOpenAICompat() error {
 	if strings.TrimSpace(c.OpenAICompatBaseURL) == "" {
 		return ErrOpenAICompatBaseURLRequired
 	}
+	u, err := url.Parse(c.OpenAICompatBaseURL)
+	internalHost := u != nil && openAICompatInternalHost(u.Hostname())
+	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !internalHost)) || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.OpenAICompatBaseURL, "#") {
+		return errors.New("OPENAI_COMPAT_BASE_URL requires HTTPS for public hosts and no credentials, query or fragment")
+	}
 	if strings.TrimSpace(c.OpenAICompatModel) == "" {
 		return ErrOpenAICompatModelRequired
 	}
@@ -526,6 +629,23 @@ func (c Config) ValidateOpenAICompat() error {
 	default:
 		return ErrOpenAICompatUnknownAuthMode
 	}
+}
+
+func openAICompatInternalHost(host string) bool {
+	if host == "host.docker.internal" || (host != "" && !strings.Contains(host, ".") && !strings.Contains(host, ":")) {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+	}
+	for _, suffix := range []string{".internal", ".local", ".localdomain", ".svc"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // SlogLevel maps the configured LOG_LEVEL word (case-insensitive) to a
@@ -816,7 +936,23 @@ func (c Config) ValidateTelegram() error {
 	if strings.TrimSpace(c.TelegramBotToken) == "" {
 		return ErrMissingTelegramToken
 	}
-	return nil
+	switch c.SecretaryModeName() {
+	case SecretaryModeOff:
+		return nil
+	case SecretaryModeApproval, SecretaryModeAuto:
+		return nil
+	default:
+		return errors.New("SECRETARY_MODE must be off, approval, or auto")
+	}
+}
+
+// SecretaryModeName normalizes the opt-in business-message behavior.
+func (c Config) SecretaryModeName() string {
+	mode := strings.ToLower(strings.TrimSpace(c.SecretaryMode))
+	if mode == "" {
+		return SecretaryModeOff
+	}
+	return mode
 }
 
 // ValidateVK checks the fields the VK binary requires at startup (the community
@@ -952,4 +1088,41 @@ func (c Config) CIWatchEnabled() bool {
 		return false
 	}
 	return c.CIWatchGitHub() || c.GiteaAPIURL != ""
+}
+
+// ValidateLO rejects incomplete transport configuration before contacting any endpoint.
+func (c Config) ValidateLO() error {
+	switch c.SecretaryModeName() {
+	case SecretaryModeOff, SecretaryModeApproval, SecretaryModeAuto:
+	default:
+		return errors.New("SECRETARY_MODE must be off, approval or auto")
+	}
+	if strings.TrimSpace(c.LOBotToken) == "" {
+		return errors.New("LO_BOT_TOKEN is required")
+	}
+	if strings.TrimSpace(c.LOAPIURL) == "" {
+		return errors.New("LO_API_URL is required")
+	}
+	if len(c.LOAllowedUsers) == 0 {
+		return errors.New("LO_ALLOWED_USERS must contain at least one LO user ID")
+	}
+	for _, id := range c.LOAllowedUsers {
+		if id <= 0 {
+			return errors.New("LO_ALLOWED_USERS must contain positive LO user IDs")
+		}
+	}
+	return nil
+}
+
+// IsLOAllowed never falls back to the Telegram or VK allow-list.
+func (c Config) IsLOAllowed(userID int64) bool {
+	if userID <= 0 {
+		return false
+	}
+	for _, allowed := range c.LOAllowedUsers {
+		if allowed == userID {
+			return true
+		}
+	}
+	return false
 }

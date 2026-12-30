@@ -1,4 +1,4 @@
-FROM golang:1.26.5
+FROM golang:1.26.12
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates git curl && \

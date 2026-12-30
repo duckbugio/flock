@@ -135,6 +135,9 @@ func TestRun_Error(t *testing.T) {
 	if last.Result.Subtype != "error_max_turns" {
 		t.Errorf("Result.Subtype = %q, want error_max_turns", last.Result.Subtype)
 	}
+	if last.Result.TerminalReason != "max_turns" || last.Result.APIErrorStatus != nil {
+		t.Errorf("structured failure = reason %q, API status %v", last.Result.TerminalReason, last.Result.APIErrorStatus)
+	}
 }
 
 // TestRun_ForwardCompat verifies the decoder tolerates future additions: an
@@ -400,6 +403,24 @@ func TestBuildArgs_MCPConfig(t *testing.T) {
 	}
 	if next := args[idx+2]; !strings.HasPrefix(next, "--") {
 		t.Fatalf("token after --mcp-config value must be a flag (variadic stop), got %q; args = %q", next, args)
+	}
+}
+
+func TestBuildArgs_AnswerOnlyDisablesToolsAndBypass(t *testing.T) {
+	args := buildArgs(Options{Model: "claude-test", AnswerOnly: true}, "reply", false)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--safe-mode", "--strict-mcp-config", "--tools", "--permission-mode default"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("answer-only args missing %q: %q", want, args)
+		}
+	}
+	if strings.Contains(joined, "bypassPermissions") {
+		t.Fatalf("answer-only args bypass permissions: %q", args)
+	}
+	for i, arg := range args {
+		if arg == "--tools" && (i+1 >= len(args) || args[i+1] != "") {
+			t.Fatalf("answer-only tools must be empty: %q", args)
+		}
 	}
 }
 

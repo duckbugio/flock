@@ -8,7 +8,7 @@
 # --- Build stage: compile the Go binary ---------------------------------------
 # Build on the native BUILDPLATFORM and cross-compile to TARGETARCH (CGO off), so
 # multi-arch builds don't pay for emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS build
 
 WORKDIR /src
 
@@ -59,7 +59,7 @@ RUN set -eux; \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin docker-buildx-plugin; \
-    npm install -g @anthropic-ai/claude-code; \
+    npm install -g @anthropic-ai/claude-code@2.1.294; \
     npm cache clean --force; \
     apt-get clean; rm -rf /var/lib/apt/lists/*
 
@@ -174,8 +174,8 @@ RUN set -eux; \
 # at the SAME uid 1000 the existing volumes are owned by.
 RUN userdel -r node 2>/dev/null || true; \
     useradd -m -u 1000 -s /bin/bash claude \
- && mkdir -p /workspace /app/data /home/claude/.claude /home/claude/.codex /opt/duck/agents \
- && chown -R claude:claude /workspace /app /home/claude/.claude /home/claude/.codex /opt/duck
+ && mkdir -p /workspace /workspace-business /app/data /home/claude/.claude /home/claude/.codex /opt/duck/agents \
+ && chown -R claude:claude /workspace /workspace-business /app /home/claude/.claude /home/claude/.codex /opt/duck
 
 # The compiled bot.
 COPY --from=build /out/flock-telegram /usr/local/bin/flock-telegram
@@ -184,6 +184,8 @@ COPY --from=build /out/flock-telegram /usr/local/bin/flock-telegram
 COPY --chown=claude:claude core/agents/*.md /opt/duck/agents/
 COPY --chown=claude:claude core/skills /opt/duck/skills
 COPY --chown=claude:claude core/CLAUDE.workspace.md.tmpl /opt/duck/CLAUDE.workspace.md.tmpl
+COPY --chown=claude:claude core/CLAUDE.assistant.md.tmpl /opt/duck/CLAUDE.assistant.md.tmpl
+COPY --chown=claude:claude core/CLAUDE.secretary.md.tmpl /opt/duck/CLAUDE.secretary.md.tmpl
 
 USER claude
 ENV HOME=/home/claude \
