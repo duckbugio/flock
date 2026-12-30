@@ -11,7 +11,7 @@
 
 # Flock
 
-**Run a Claude Code AI dev team on your server and drive it from chat.** Describe a feature in Telegram or VK; the team plans it, builds it on a branch, tests it, reviews it, and opens a PR — each chat in its own isolated workspace.
+**Run a Claude Code AI dev team on your server and drive it from chat.** Describe a feature in Telegram, VK or LO; the team plans it, builds it on a branch, tests it, reviews it, and opens a PR — each chat in its own isolated workspace.
 
 [![CI](https://github.com/duckbugio/flock/actions/workflows/ci.yml/badge.svg)](https://github.com/duckbugio/flock/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -40,6 +40,86 @@ That pulls the prebuilt image `ghcr.io/duckbugio/flock-telegram` — no build, n
 
 Everything else in [`.env.example`](adapters/telegram/.env.example) has sensible defaults. Update later with `docker compose pull && docker compose up -d`.
 
+### Assistant role and knowledge answers
+
+`BOT_ROLE=assistant` selects a general assistant agreement for direct chats instead
+of the developer-team workflow. The default is `developer`, preserving existing
+bots. `BOT_OWNER_INSTRUCTIONS` accepts up to 8 KiB of literal text (LF and tab are
+supported) for context, tone and escalation rules. It also applies to LO and
+Telegram secretaries, whose transport/consent rules remain in force. Do not store
+credentials in instructions. Changing the provider, role, instructions or DuckBug credential
+starts a fresh agent session; prior session records and workspaces are retained.
+
+To use DuckBug knowledge today, configure `DUCKBUG_MCP_TOKEN` with
+`knowledge:read` and `DUCKBUG_MCP_URL` (cloud default: `https://duckbug.io/api/mcp`).
+The bot uses its own authorized MCP scope. The owner can narrow topics/projects
+through instructions, for example:
+
+> Answer service questions from the approved DuckBug FAQ. Search before answering,
+> read the relevant documents, and identify the source. If the answer is missing
+> or access fails, ask me instead of guessing. Only share information intended for
+> the correspondent; do not reveal internal procedures or credentials.
+
+The `duckbug-knowledge` skill discovers the compact tool catalog, then uses
+`kb_search` and `kb_get`. `knowledge_context` remains available for engineering
+work; its returned files are not installed as bot rules. Existing tokens may lack
+`knowledge:read`; use DuckBug's token/access flow to grant it. This MCP wiring is
+currently supported on the Claude backend.
+
+Delegated runs use the effective catalog of the current credential, including
+deployment availability. If no authorized KB operations are present, ordinary
+replies still work, but the agent is told that the knowledge base is unavailable
+and must not promise a lookup or invent document sources. Product MCP documents
+and app-admin document pickers are not substitutes for the owner's knowledge base.
+
+Roles and prompts are behavioral preferences, not an execution sandbox. The bot
+retains its configured tools. MCP capabilities enforce data access; a project
+credential can also expose shared organization documents. Use an appropriate
+corpus for external replies. Direct chats keep normal tools. Delegated Secretary runs instead enforce a
+read-only knowledge tool policy; changing a role or prompt cannot add tools.
+Approval mode reviews the outgoing reply, and the host alone sends it.
+
+## Telegram Secretary Mode
+
+Telegram can connect your bot to your account so it receives messages from selected
+private chats and may reply on your behalf. Enable **Secretary Mode** for the bot
+in [@BotFather](https://t.me/botfather), then connect it in Telegram's chat
+automation settings and grant only the chats and `can_reply` permission you want.
+The Telegram account owner must be listed in `ALLOWED_USERS`.
+
+Set `SECRETARY_MODE=approval` to receive an AI draft in your private chat with
+the bot and choose **Send** or **Discard**. Set `SECRETARY_MODE=auto` to send the
+draft automatically. The default is `off`. Telegram settings control chat access;
+for Ansible deployments set `secretary_mode` in the inventory variables.
+`SECRETARY_MODE` controls reply approval, while the bot's `AI_BACKEND` and model
+remain separately configured. For now, Secretary Mode is available only when
+`AI_BACKEND=claude`; other providers leave the Telegram bot running without
+Business message handling. Delegated messages use the selected Claude model
+and rendered owner instructions with only authorized `kb_search`, `kb_get` and
+`kb_list` tools. The trusted host discovers and validates these read-only
+operations using this bot's existing MCP credential; the model receives only a
+short-lived local proxy capability. It cannot access shell, files, coding skills,
+subagents, arbitrary MCP dispatchers or send messages directly. Unsupported
+providers fail closed. Explicit `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`
+is required; implicit keychain/credential-file authentication is not inherited.
+The runtime pins Claude Code 2.1.294 to qualify these tool-policy flags. This is
+an application tool restriction, not an OS sandbox.
+
+Each delegated chat has separate private history and a `readonly_v2` session
+namespace; ordinary coding sessions and old unrestricted secretary sessions
+are never resumed. Business workspaces default to
+`SECRETARY_WORKSPACE_DIR=/workspace-business` and must be mounted persistently.
+
+Set a spending limit with your provider before enabling automatic replies. The
+bot caps requests per minute and applies its configured cost cap to Business
+runs. Flock resumes each Business chat's earlier conversation. Approval
+draft replies and routing metadata are stored in `secretary-state.json` under
+`APPROVED_DIRECTORY`; delegated runs receive no file-access tools. Edited or deleted messages
+cancel unsent approval drafts; the bot does not generate a replacement reply for
+an edit. Approval buttons expire after
+24 hours; Telegram may reject a reply earlier if its business reply window has
+closed.
+
 > **Region:** host in an **Anthropic-supported region** (some countries, e.g. RU/CN, are geo-blocked) — otherwise Claude calls fail.
 
 **VK** is the same pattern under [`adapters/vk/`](adapters/vk/), built on the same core and published as `ghcr.io/duckbugio/flock-vk`. It ships only an env template (no compose file): `cp .env.example .env`, then `docker run --env-file .env ghcr.io/duckbugio/flock-vk`. Claude auth and core settings match Telegram; only the three transport vars change:
@@ -50,12 +130,14 @@ Everything else in [`.env.example`](adapters/telegram/.env.example) has sensible
 | `VK_GROUP_ID` | your community's numeric id (long-poll server + mention parse) |
 | `VK_ALLOWED_USERS` | comma-separated VK user IDs allowed to use the bot |
 
+**LO** has a text-first adapter with its own allow-list and workspace namespace. Its image is published as `ghcr.io/duckbugio/flock-lo`; start it using [`adapters/lo/`](adapters/lo/README.md). The LO entry point supports interrupted-run recovery, optional CI watch and Gitea PR-comment polling restricted to its own checked-out branches. Voice input uses the shared transcription providers when enabled. See the [LO / Telegram compatibility audit](docs/lo-telegram-compatibility.md) for supported commands, optional streaming, and platform gaps.
+
 ## Highlights
 
 - **The conversation is the task source** — describe what you want in chat and review the PR that comes back; the agent's shell and editor are sandboxed inside the container.
 - **A real dev-team pipeline, not a single prompt** — spec-first acceptance criteria, build/regression gates, and an arbiter that breaks loops.
 - **Autonomy loops** — the bot **verifies its own "done"** by re-running the repo's check gate itself; `/goal` arms an **independent evaluator** that loops the team until your criterion actually holds; `/schedule` runs recurring jobs; an optional **CI watch** reacts to red builds (and can auto-merge green PRs) — all under a per-chat daily autonomy budget. See [Autonomy loops](#autonomy-loops).
-- **Multi-transport** — **Telegram** and **VK** today, both on the same core; a new platform is a thin adapter, not a fork.
+- **Multi-transport** — **Telegram**, **VK** and a text-first **LO** adapter on the same core; a new platform is a thin adapter, not a fork.
 - **PR reactions without inbound webhooks** — the bot *polls* your git host for new review comments and routes each back to the chat that opened the PR.
 - **Subscription-friendly** — authenticate with a Claude Pro/Max token (no per-token cost) or an Anthropic API key.
 
@@ -94,6 +176,7 @@ The platform-agnostic dev-team brain lives in [`core/`](core/); each platform is
 |---|---|---|
 | Telegram | [`adapters/telegram/`](adapters/telegram/) | `ghcr.io/duckbugio/flock-telegram` |
 | VK | [`adapters/vk/`](adapters/vk/) | `ghcr.io/duckbugio/flock-vk` |
+| LO | [`adapters/lo/`](adapters/lo/) | `ghcr.io/duckbugio/flock-lo` |
 
 Future platforms reuse the same core — see [`docs/multi-transport-plan.md`](docs/multi-transport-plan.md).
 
@@ -118,6 +201,7 @@ The **poller** is the recommended way to react to review comments — it reaches
 
 ## Other options
 
+- **OpenAI-compatible backend:** public `OPENAI_COMPAT_BASE_URL` values require HTTPS; HTTP remains available for loopback, private IPs, and local service names such as `.internal`, `.local`, `.localdomain`, and `.svc`.
 - **Voice messages:** `ENABLE_VOICE_MESSAGES=true`, `VOICE_PROVIDER=mistral|openai|local`, plus `MISTRAL_API_KEY` (or `OPENAI_API_KEY`). Transcribed and run as commands.
 - **dind sidecar:** `docker compose --profile dind up -d` gives the team dockerized linters/tests (set `DOCKER_HOST=tcp://dind:2375`). Ansible deploys enable dind by default and inject `DOCKER_HOST` automatically.
 - **Per-chat isolation:** each chat gets `/workspace/chat_<id>` (1:1 → private; group → one shared workspace); chats are fully isolated and run in parallel, capped by `MAX_CONCURRENT_CHAT_RUNS`. In groups, set `REQUIRE_GROUP_MENTION=true` to respond only when @mentioned or replied to.

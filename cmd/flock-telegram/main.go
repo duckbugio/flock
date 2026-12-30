@@ -60,6 +60,8 @@ func main() {
 // run holds the adapter's startup and serve logic, returning a process exit code.
 // Splitting it out of main lets deferred cleanups (signal context, dispatcher
 // drain) run before the process exits, which a direct os.Exit in main would skip.
+//
+//nolint:gocyclo // Startup wires independently gated services; keep their failure paths explicit.
 func run() int {
 	cfg, err := config.Load()
 	if err != nil {
@@ -140,19 +142,22 @@ func run() int {
 	// Per-chat workspaces (isolated /workspace/chat_<id> with a rendered CLAUDE.md
 	// + agents) and the dispatcher enforcing parallel-across-chats / serial-within.
 	ws := &workspace.Renderer{
-		BaseDir:          cfg.ApprovedDirectory,
-		TemplatePath:     cfg.TeamTemplatePath,
-		AgentsDir:        cfg.TeamAgentsDir,
-		SkillsDir:        cfg.TeamSkillsDir,
-		PrePRCycles:      cfg.PrePRCycles,
-		PrReviewCycles:   cfg.PrReviewCycles,
-		EnablePRReview:   cfg.EnablePRReview,
-		GitHost:          cfg.GitHost,
-		AutoApproveScope: cfg.AutoApproveScopeLevel(),
+		BaseDir:           cfg.ApprovedDirectory,
+		TemplatePath:      cfg.WorkspaceTemplatePath(),
+		InstructionsName:  cfg.WorkspaceInstructionsName(),
+		OwnerInstructions: cfg.BotOwnerInstructions,
+		KnowledgeEnabled:  cfg.DuckBugMCPEnabled(),
+		AgentsDir:         cfg.TeamAgentsDir,
+		SkillsDir:         cfg.TeamSkillsDir,
+		PrePRCycles:       cfg.PrePRCycles,
+		PrReviewCycles:    cfg.PrReviewCycles,
+		EnablePRReview:    cfg.EnablePRReview,
+		GitHost:           cfg.GitHost,
+		AutoApproveScope:  cfg.AutoApproveScopeLevel(),
 	}
 	// Durable per-chat session store: chatID -> session_id, reloaded on startup so
 	// conversations survive a restart and resumed via --resume (plan §4).
-	sessions, err := session.Open(cfg.SessionStoreFile())
+	sessions, err := session.OpenVersioned(cfg.SessionStoreFile(), cfg.AgentSessionRevision())
 	if err != nil {
 		logger.Error("open session store", "path", cfg.SessionStoreFile(), "error", err)
 		return 1
@@ -202,11 +207,15 @@ func run() int {
 			"effective", cfg.ShutdownDrain(),
 		)
 	}
+	var secretaryCleanup func()
 	defer func() {
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.ShutdownDrain())
 		defer cancelDrain()
 		if err := disp.Shutdown(drainCtx); err != nil {
 			logger.Warn("dispatcher drain deadline reached; survivors cancelled", "error", err)
+		}
+		if secretaryCleanup != nil {
+			secretaryCleanup()
 		}
 	}()
 
@@ -220,16 +229,15 @@ func run() int {
 
 	guards := chat.GuardConfig{CostCapUSD: cfg.EffectiveCostCapUSD()}
 
-	opts2 := []bot.Option{
+	opts2 := append([]bot.Option{
 		bot.WithDefaultHandler(textHandler(cfg, &svc, &vt, &up, limiter, costs, guards)),
-	}
+	}, secretaryBotOptions(cfg, provider.Name)...)
 
 	b, err := bot.New(cfg.TelegramBotToken, opts2...)
 	if err != nil {
 		logger.Error("create bot", "error", err)
 		return 1
 	}
-
 	// Voice transcription is optional and OFF by default. A provider
 	// misconfiguration (unknown VOICE_PROVIDER, missing key/command) is non-fatal:
 	// log a warning and run with voice disabled so text handling is unaffected.
@@ -259,6 +267,20 @@ func run() int {
 			)
 			logger.Info("voice transcription enabled", "provider", cfg.VoiceProvider)
 		}
+	}
+	// Keep the interface nil when voice is disabled; wrapping a nil pointer
+	// would make the secretary treat it as an available transcriber.
+	var secretaryTranscriber secretaryVoice
+	if vt != nil {
+		secretaryTranscriber = vt
+	}
+	secretaryCleanup, err = wireSecretary(cfg, b, logger, secretaryRuntime{
+		runner: runner, voice: secretaryTranscriber, opts: opts, providerName: provider.Name,
+		workspace: ws, sessions: sessions, costs: costs, dispatcher: disp,
+	})
+	if err != nil {
+		logger.Error("open secretary state", "error", err)
+		return 1
 	}
 
 	// Inbound document/photo uploads. Always enabled: the uploader saves files to
@@ -739,7 +761,7 @@ func botID(b *bot.Bot) int64 {
 // assistantAuthorLabel names the bot's own earlier message when it is the quoted
 // original, so the folded context reads as coming from the assistant rather than a
 // human participant.
-const assistantAuthorLabel = "the assistant"
+const assistantAuthorLabel = chat.AssistantAuthorLabel
 
 // quotedContext extracts the quoted/replied-to original from a message so it can be
 // folded into the prompt (via chat.QuotedPrompt). It returns an empty text when the

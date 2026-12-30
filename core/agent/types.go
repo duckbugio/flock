@@ -51,6 +51,10 @@ type RunResult struct {
 	DurationMS int64
 	IsError    bool
 	Subtype    string
+	// TerminalReason and APIErrorStatus carry structured failure details when
+	// the provider exposes them; they contain no conversation text.
+	TerminalReason string
+	APIErrorStatus *int
 }
 
 // ImageInput is a single image attachment for a run.
@@ -70,6 +74,12 @@ type Options struct {
 	Effort    string
 	Env       []string
 	Images    []ImageInput
+	// AnswerOnly disables agent tools for delegated chat messages. No current
+	// adapter uses it; retain the runner capability for future transports.
+	AnswerOnly bool
+	// DelegatedReadOnly permits knowledge retrieval, never local or mutating tools.
+	// Providers without this policy must reject the run instead of falling back.
+	DelegatedReadOnly bool
 }
 
 // Runner runs prompts through a provider.

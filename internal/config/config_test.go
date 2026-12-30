@@ -903,6 +903,36 @@ func TestValidateOpenAICompatBillingRequiresAckAndKey(t *testing.T) {
 	}
 }
 
+func TestValidateOpenAICompatRejectsInsecurePublicURL(t *testing.T) {
+	base := Config{
+		AIBackend: AIBackendOpenAICompat, OpenAICompatModel: "model",
+		OpenAICompatAPIKey: "test-key", OpenAICompatBillingAck: true,
+	}
+	for _, value := range []string{
+		"not-a-url", "http://api.example.test/v1", "https://api.example.test/v1?",
+		"https://api.example.test/v1#", "https://user:pass@api.example.test/v1",
+	} {
+		c := base
+		c.OpenAICompatBaseURL = value
+		if err := c.ValidateOpenAICompat(); err == nil {
+			t.Errorf("accepted insecure URL %q", value)
+		}
+	}
+	for _, value := range []string{
+		"http://localhost:8080/v1", "http://127.0.0.1:8080/v1", "http://[::1]:8080/v1",
+		"http://vllm:8000/v1", "http://host.docker.internal:8000/v1",
+		"http://10.0.0.5:8000/v1", "http://[fd00::5]:8000/v1",
+		"http://vllm.default.svc.cluster.local:8000/v1", "http://gateway.internal:8000/v1",
+		"http://model.localdomain:8000/v1", "http://model.local:8000/v1",
+	} {
+		c := base
+		c.OpenAICompatBaseURL = value
+		if err := c.ValidateOpenAICompat(); err != nil {
+			t.Errorf("rejected internal URL %q: %v", value, err)
+		}
+	}
+}
+
 //nolint:gosec // fake credential env var is required for auth validation coverage.
 func TestValidateOpenAICompatAcceptsAPIKeyFromNamedEnv(t *testing.T) {
 	t.Setenv("DASHSCOPE_API_KEY", "dashscope-key")
@@ -993,6 +1023,22 @@ func TestAutonomyStoreFileDefaults(t *testing.T) {
 	}
 }
 
+func TestTelegramSecretaryModeUsesSelectedProvider(t *testing.T) {
+	base := Config{TelegramBotToken: "123:token", SecretaryMode: "approval"}
+	for _, mode := range []string{"approval", "auto"} {
+		c := base
+		c.SecretaryMode = mode
+		if err := c.ValidateTelegram(); err != nil {
+			t.Fatalf("%s mode: %v", mode, err)
+		}
+	}
+	invalid := base
+	invalid.SecretaryMode = "unknown"
+	if err := invalid.ValidateTelegram(); err == nil {
+		t.Fatal("Secretary Mode accepted unknown mode")
+	}
+}
+
 func TestEffectiveGoalMaxAttempts(t *testing.T) {
 	for in, want := range map[int]int{0: 1, -3: 1, 1: 1, 5: 5} {
 		c := Config{GoalMaxAttempts: in}
@@ -1013,5 +1059,65 @@ func TestDuckBugMCPEnabled(t *testing.T) {
 	noURL := Config{DuckBugMCPToken: "sk-duck-api01-x", DuckBugMCPURL: " "} //nolint:gosec // test fixture
 	if noURL.DuckBugMCPEnabled() {
 		t.Error("a blank URL must disable the DuckBug MCP")
+	}
+}
+
+func TestOwnerConfiguration(t *testing.T) {
+	c := Config{
+		BotRole: BotRoleAssistant, BotOwnerInstructions: "Use the FAQ.\nAnswer in Russian.",
+		AssistantTemplatePath: "/assistant", TeamTemplatePath: "/developer",
+	}
+	if err := c.ValidateBotInstructions(); err != nil {
+		t.Fatal(err)
+	}
+	if c.WorkspaceTemplatePath() != "/assistant" {
+		t.Fatal("assistant template not selected")
+	}
+	revision := c.AgentSessionRevision()
+	c.BotOwnerInstructions += "\nAsk before acting."
+	if revision == c.AgentSessionRevision() {
+		t.Fatal("instruction changes reused old sessions")
+	}
+	c.BotRole = BotRoleDeveloper
+	if c.WorkspaceTemplatePath() != "/developer" {
+		t.Fatal("developer template not selected")
+	}
+	for _, text := range []string{strings.Repeat("x", 8193), "hidden\x00instruction", "carriage\rreturn"} {
+		c.BotOwnerInstructions = text
+		if c.ValidateBotInstructions() == nil {
+			t.Fatal("unsafe instructions accepted")
+		}
+	}
+	c.BotOwnerInstructions = ""
+	c.BotRole = "unknown"
+	if c.ValidateBotInstructions() == nil {
+		t.Fatal("unknown role accepted")
+	}
+	if (Config{}).AgentSessionRevision() != "" {
+		t.Fatal("legacy session keys changed")
+	}
+}
+
+func TestKnowledgeAccessChangesSessionRevision(t *testing.T) {
+	c := Config{DuckBugMCPToken: "first-token", DuckBugMCPURL: "https://duckbug.io/api/mcp"}
+	first := c.AgentSessionRevision()
+	c.DuckBugMCPToken = "rotated-token"
+	if first == c.AgentSessionRevision() {
+		t.Fatal("credential rotation reused knowledge history")
+	}
+	if strings.Contains(c.AgentSessionRevision(), "token") {
+		t.Fatal("revision exposes credentials")
+	}
+}
+
+func TestProviderChangeDoesNotReuseForeignSessionIDs(t *testing.T) {
+	c := Config{BotRole: BotRoleAssistant}
+	claude := c.AgentSessionRevision()
+	c.AIBackend = AIBackendCodex
+	if claude == c.AgentSessionRevision() {
+		t.Fatal("provider switch reused foreign model session")
+	}
+	if c.WorkspaceInstructionsName() != "AGENTS.md" {
+		t.Fatal("Codex agreement not selected")
 	}
 }

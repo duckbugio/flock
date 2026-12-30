@@ -40,6 +40,14 @@ Cela récupère l'image pré-construite `ghcr.io/duckbugio/flock-telegram` — a
 
 Tout le reste dans [`.env.example`](adapters/telegram/.env.example) a des valeurs par défaut raisonnables. Mettez à jour plus tard avec `docker compose pull && docker compose up -d`.
 
+### Mode secrétaire Telegram
+
+Activez ce mode pour le bot dans @BotFather et choisissez les conversations privées accessibles dans Telegram. Le propriétaire du compte doit figurer dans `ALLOWED_USERS`. `SECRETARY_MODE=approval` envoie un brouillon au propriétaire pour validation ou rejet ; `SECRETARY_MODE=auto` répond immédiatement. Les réponses utilisent le fournisseur et le modèle IA choisis pour le bot (`AI_BACKEND`) ; Telegram ne sélectionne pas de modèle distinct. Avec Claude, le secrétaire utilise l’agent Flock complet, ses outils, MCP et une session persistante par conversation Business. Fixez une limite de dépenses chez le fournisseur avant d'activer les réponses automatiques. [Détails en anglais](README.md#telegram-secretary-mode).
+
+Pour le moment, le mode secrétaire nécessite `AI_BACKEND=claude` ; avec les autres fournisseurs, le bot reste actif sans traiter les messages Business.
+
+N’accordez l’accès qu’aux conversations dont vous faites confiance aux participants pour utiliser les outils et MCP de Flock. La validation ne contrôle que la réponse envoyée : les outils peuvent agir avant votre validation et l’annulation n’efface pas ces actions.
+
 > **Région :** hébergez dans une **région prise en charge par Anthropic** (certains pays, par exemple RU/CN, sont bloqués géographiquement) — sinon les appels à Claude échouent.
 
 **VK** suit le même schéma sous [`adapters/vk/`](adapters/vk/), construit sur le même cœur et publié sous `ghcr.io/duckbugio/flock-vk`. Il ne fournit qu'un modèle d'environnement (pas de fichier compose) : `cp .env.example .env`, puis `docker run --env-file .env ghcr.io/duckbugio/flock-vk`. L'authentification Claude et les paramètres du cœur sont identiques à ceux de Telegram ; seules les trois variables de transport changent :

@@ -96,6 +96,31 @@ func TestEnsureRendersWorkspace(t *testing.T) {
 	}
 }
 
+func TestBusinessWorkspaceRendersRoleWithoutUnsupportedConventions(t *testing.T) {
+	r := newTestRenderer(t)
+	role := filepath.Join(t.TempDir(), "secretary.md")
+	if err := os.WriteFile(role, []byte("---\nname: secretary\n---\n\nBusiness role instructions.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.RolePath = role
+	r.FileDeliveryDisabled = true
+	r.FollowupsDisabled = true
+	workdir, err := r.Ensure("business_10_20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(workdir, "CLAUDE.md")) //nolint:gosec // controlled temp workspace
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "Business role instructions.") || strings.Contains(text, "name: secretary") ||
+		strings.Contains(text, "After the run finishes, each regular file") ||
+		strings.Contains(text, "schedule a follow-up instead") {
+		t.Fatalf("business workspace conventions: %q", text)
+	}
+}
+
 // TestEnsureCopiesSkills asserts the skills tree (each <name>/SKILL.md) is mirrored
 // into the workspace's .claude/skills/, preserving the subdirectory layout.
 func TestEnsureCopiesSkills(t *testing.T) {
@@ -343,5 +368,85 @@ func TestAutoApproveScopeSubstitution(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "auto=trivial") {
 		t.Fatalf("AutoApproveScope must substitute, got: %s", data)
+	}
+}
+
+func TestWorkspaceWithoutFileDeliveryDoesNotPromiseAttachments(t *testing.T) {
+	r := newTestRenderer(t)
+	r.FileDeliveryDisabled = true
+	ws, err := r.Ensure("77")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(ws, "CLAUDE.md")) //nolint:gosec // Controlled test workspace.
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, "cannot deliver attachments") || !strings.Contains(text, "shot <url>") {
+		t.Fatal("missing local artifact instructions")
+	}
+	if strings.Contains(text, "sent to the user as a Telegram document") ||
+		strings.Contains(text, "delivers it to the user in chat") {
+		t.Fatal("unsupported attachment delivery promised")
+	}
+}
+
+func TestOwnerPreferencesAreLiteralAndPrecedeTransportRules(t *testing.T) {
+	r := newTestRenderer(t)
+	r.OwnerInstructions = "Answer from the FAQ.\nKeep ${GIT_HOST} and $(command) literal."
+	r.KnowledgeEnabled = true
+	role := filepath.Join(t.TempDir(), "secretary.md")
+	if err := os.WriteFile(role, []byte("Never approve a reply yourself."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.RolePath = role
+	ws, err := r.Ensure("secretary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(ws, "CLAUDE.md")) //nolint:gosec // controlled test path
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, r.OwnerInstructions) {
+		t.Fatal("owner instructions were interpolated or lost")
+	}
+	if strings.Index(text, r.OwnerInstructions) > strings.Index(text, "Never approve") {
+		t.Fatal("transport rules must follow owner preferences")
+	}
+	if !strings.Contains(text, "duckbug-knowledge") {
+		t.Fatal("knowledge retrieval instructions missing")
+	}
+	r.OwnerInstructions = ""
+	r.KnowledgeEnabled = false
+	if _, err := r.Ensure("secretary"); err != nil {
+		t.Fatal(err)
+	}
+	body, err = os.ReadFile(filepath.Join(ws, "CLAUDE.md")) //nolint:gosec // controlled test path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "Answer from the FAQ") {
+		t.Fatal("removed instructions remained in workspace")
+	}
+}
+
+func TestCodexUsesNativeAgreement(t *testing.T) {
+	r := newTestRenderer(t)
+	r.InstructionsName = "AGENTS.md"
+	r.OwnerInstructions = "Answer as an assistant."
+	ws, err := r.Ensure("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(ws, "AGENTS.md")) //nolint:gosec // controlled test path
+	if err != nil || !strings.Contains(string(body), r.OwnerInstructions) {
+		t.Fatal("Codex owner preferences missing")
+	}
+	r.InstructionsName = "../outside"
+	if _, err := r.Ensure("codex"); err == nil {
+		t.Fatal("invalid instructions filename accepted")
 	}
 }
