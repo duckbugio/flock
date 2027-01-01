@@ -20,6 +20,8 @@
 
 它基于你的 Claude **Pro/Max 订阅**（无按 token 计费）或一个 Anthropic API 密钥运行，以**预构建的 Docker 镜像**形式发布（无需构建步骤），并将每个聊天保持在各自的沙箱化工作区中。
 
+Flock 是 [DuckBug](https://duckbug.io/en/) 团队的开源机器人。DuckBug 把错误、Pull Request、服务器和任务集中在一处。
+
 ## 快速上手（Docker）
 
 ```bash
