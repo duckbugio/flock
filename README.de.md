@@ -20,6 +20,8 @@
 
 Es läuft über dein Claude-**Pro/Max-Abonnement** (keine Abrechnung pro Token) oder einen Anthropic-API-Key, wird als **vorgefertigte Docker-Images** ausgeliefert (kein Build-Schritt) und hält jeden Chat in seinem eigenen sandboxed Workspace.
 
+Flock ist der Open-Source-Bot des Teams hinter [DuckBug](https://duckbug.io/en/), wo Fehler, Pull Requests, Server und Aufgaben an einem Ort liegen.
+
 ## Schnellstart (Docker)
 
 ```bash
